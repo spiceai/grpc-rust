@@ -164,20 +164,16 @@ mod tests {
             Record::from_rdata(
                 Name::from_ascii("test.local.").unwrap(),
                 300,
-                RData::TXT(TXT::new(vec![
-                    "one".to_string(),
-                    "two".to_string(),
-                    "three".to_string(),
-                ])),
+                RData::TXT(
+                    TXT::try_new(["one", "two", "three"].iter().map(|s| s.as_bytes())).unwrap(),
+                ),
             ),
             Record::from_rdata(
                 Name::from_ascii("test.local.").unwrap(),
                 300,
-                RData::TXT(TXT::new(vec![
-                    "abc".to_string(),
-                    "def".to_string(),
-                    "ghi".to_string(),
-                ])),
+                RData::TXT(
+                    TXT::try_new(["abc", "def", "ghi"].iter().map(|s| s.as_bytes())).unwrap(),
+                ),
             ),
         ];
 
