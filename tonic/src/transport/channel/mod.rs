@@ -35,7 +35,9 @@ pub use endpoint::Endpoint;
 #[cfg(feature = "_tls-any")]
 pub use tls::ClientTlsConfig;
 
-use self::service::{Connection, DynamicServiceStream, Executor, SharedExec};
+use self::service::{
+    Connection, DynamicServiceStream, Executor, RequestNotSent, Resent, SharedExec,
+};
 use crate::body::Body;
 use bytes::Bytes;
 use http::{
@@ -47,7 +49,7 @@ use std::{
     future::Future,
     hash::Hash,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -89,14 +91,38 @@ const DEFAULT_BUFFER_SIZE: usize = 1024;
 /// cloning the `Channel` type is cheap and encouraged.
 #[derive(Clone)]
 pub struct Channel {
-    svc: Buffer<Request<Body>, BoxFuture<'static, Result<Response<Body>, crate::BoxError>>>,
+    svc: BufferService,
 }
+
+type BufferService =
+    Buffer<Request<Body>, BoxFuture<'static, Result<Response<Body>, crate::BoxError>>>;
+type BufferFuture =
+    BufferResponseFuture<BoxFuture<'static, Result<Response<Body>, crate::BoxError>>>;
 
 /// A future that resolves to an HTTP response.
 ///
 /// This is returned by the `Service::call` on [`Channel`].
 pub struct ResponseFuture {
-    inner: BufferResponseFuture<BoxFuture<'static, Result<Response<Body>, crate::BoxError>>>,
+    state: ResponseState,
+}
+
+/// A request is sent at most twice. The second attempt happens only when the
+/// connection gave the request back unsent, typically because it received
+/// GOAWAY before taking the request, so the server never saw the first attempt.
+enum ResponseState {
+    /// The first attempt, holding a handle to the channel for the second.
+    Sent {
+        fut: BufferFuture,
+        svc: Option<BufferService>,
+    },
+    /// Waiting for the channel to take the second attempt.
+    Resending {
+        svc: BufferService,
+        // Boxed: only resent requests pay for the space.
+        request: Option<Box<Request<Body>>>,
+    },
+    /// The second attempt. Its outcome is final.
+    Resent { fut: BufferFuture },
 }
 
 impl Channel {
@@ -239,9 +265,14 @@ impl Service<http::Request<Body>> for Channel {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let inner = Service::call(&mut self.svc, request);
+        let fut = Service::call(&mut self.svc, request);
 
-        ResponseFuture { inner }
+        ResponseFuture {
+            state: ResponseState::Sent {
+                fut,
+                svc: Some(self.svc.clone()),
+            },
+        }
     }
 }
 
@@ -249,9 +280,42 @@ impl Future for ResponseFuture {
     type Output = Result<Response<Body>, super::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.inner)
-            .poll(cx)
-            .map_err(super::Error::from_source)
+        let state = &mut self.state;
+        loop {
+            match state {
+                ResponseState::Sent { fut, svc } => {
+                    let error = match ready!(Pin::new(fut).poll(cx)) {
+                        Ok(response) => return Poll::Ready(Ok(response)),
+                        Err(error) => error,
+                    };
+                    let svc = svc.take().expect("polled after completion");
+                    match RequestNotSent::recover(error) {
+                        Ok(mut request) => {
+                            tracing::debug!("connection returned the request unsent; resending");
+                            request.extensions_mut().insert(Resent);
+                            *state = ResponseState::Resending {
+                                svc,
+                                request: Some(Box::new(request)),
+                            };
+                        }
+                        Err(error) => return Poll::Ready(Err(super::Error::from_source(error))),
+                    }
+                }
+                ResponseState::Resending { svc, request } => {
+                    if let Err(error) = ready!(Service::poll_ready(svc, cx)) {
+                        return Poll::Ready(Err(super::Error::from_source(error)));
+                    }
+                    let request = request.take().expect("polled after completion");
+                    let fut = Service::call(svc, *request);
+                    *state = ResponseState::Resent { fut };
+                }
+                ResponseState::Resent { fut } => {
+                    return Pin::new(fut).poll(cx).map_err(|error| {
+                        super::Error::from_source(RequestNotSent::into_reported(error))
+                    });
+                }
+            }
+        }
     }
 }
 

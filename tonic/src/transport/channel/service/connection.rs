@@ -22,7 +22,7 @@
  *
  */
 
-use super::{AddOrigin, Reconnect, SharedExec, UserAgent};
+use super::{AddOrigin, Reconnect, RequestNotSent, SharedExec, UserAgent};
 use crate::{
     body::Body,
     transport::{Endpoint, channel::BoxFuture, service::GrpcTimeout},
@@ -193,9 +193,20 @@ impl tower::Service<Request<Body>> for SendRequest {
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let fut = self.inner.send_request(req);
+        let fut = self.inner.try_send_request(req);
 
-        Box::pin(async move { fut.await.map_err(Into::into).map(|res| res.map(Body::new)) })
+        Box::pin(async move {
+            match fut.await {
+                Ok(res) => Ok(res.map(Body::new)),
+                // hyper gives the request back only when none of it was written,
+                // e.g. the connection received GOAWAY before taking it. The
+                // channel sends it again on a new connection.
+                Err(mut err) => match err.take_message() {
+                    Some(req) => Err(RequestNotSent::new(req, err.into_error()).into()),
+                    None => Err(err.into_error().into()),
+                },
+            }
+        })
     }
 }
 

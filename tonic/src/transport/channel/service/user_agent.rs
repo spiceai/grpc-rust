@@ -22,6 +22,7 @@
  *
  */
 
+use super::Resent;
 use http::{HeaderValue, Request, header::USER_AGENT};
 use std::task::{Context, Poll};
 use tower_service::Service;
@@ -63,6 +64,11 @@ where
     }
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
+        // A resent request already carries the user agent from its first attempt.
+        if req.extensions().get::<Resent>().is_some() {
+            return self.inner.call(req);
+        }
+
         if let Ok(Some(user_agent)) = req
             .headers_mut()
             .try_insert(USER_AGENT, self.user_agent.clone())
