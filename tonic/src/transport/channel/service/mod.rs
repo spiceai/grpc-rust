@@ -31,6 +31,9 @@ use self::user_agent::UserAgent;
 mod reconnect;
 use self::reconnect::Reconnect;
 
+mod resend;
+pub(super) use self::resend::{RequestNotSent, Resent};
+
 mod connection;
 pub(super) use self::connection::Connection;
 
